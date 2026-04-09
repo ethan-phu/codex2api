@@ -138,9 +138,33 @@ var WebsocketExecuteFunc func(ctx context.Context, account *auth.Account, reques
 // sessionID 可选，用于 prompt cache 会话绑定
 // useWebsocket 可选，如果为 true 则使用 WebSocket 连接
 // headers 下游请求头，用于设备指纹学习
-func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []byte, sessionID string, proxyOverride string, apiKey string, deviceCfg *DeviceProfileConfig, headers http.Header, useWebsocket ...bool) (*http.Response, error) {
+func ExecuteRequest(ctx context.Context, account *auth.Account, requestBody []byte, sessionID string, proxyOverride string, apiKey string, deviceCfg *DeviceProfileConfig, headers http.Header, useWebsocketOrCapability ...any) (*http.Response, error) {
+	useWebsocket := false
+	capability := RequestCapabilityResponses
+	for _, option := range useWebsocketOrCapability {
+		switch v := option.(type) {
+		case bool:
+			useWebsocket = v
+		case RequestCapability:
+			capability = v
+		}
+	}
+
+	if account != nil {
+		account.Mu().RLock()
+		accountType := account.Type
+		account.Mu().RUnlock()
+		if accountType == "api_key" {
+			mappedBody, _, err := ApplyAPIKeyModelMapping(account, requestBody)
+			if err != nil {
+				return nil, ErrBadRequest(err.Error())
+			}
+			return APIKeyExecuteFunc(ctx, account, mappedBody, capability, proxyOverride, headers)
+		}
+	}
+
 	// 检查是否使用 WebSocket
-	if len(useWebsocket) > 0 && useWebsocket[0] && WebsocketExecuteFunc != nil {
+	if useWebsocket && WebsocketExecuteFunc != nil {
 		return WebsocketExecuteFunc(ctx, account, requestBody, sessionID, proxyOverride, apiKey, deviceCfg, headers)
 	}
 

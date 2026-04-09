@@ -3,7 +3,9 @@ package proxy
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -211,5 +213,104 @@ func TestResolveSessionIDPrefersContinuityHeaders(t *testing.T) {
 	headers.Set("Idempotency-Key", "idempotency-key-1")
 	if got := ResolveSessionID(headers, []byte(`{"prompt_cache_key":"body-key"}`)); got != "idempotency-key-1" {
 		t.Fatalf("ResolveSessionID() = %q, want %q", got, "idempotency-key-1")
+	}
+}
+
+func TestExecuteRequestRoutesAPIKeyAccountToOpenAICompatibleExecutor(t *testing.T) {
+	account := &auth.Account{
+		DBID:         7,
+		Type:         "api_key",
+		AccessToken:  "sk-test",
+		BaseURL:      "https://provider.example.com/v1",
+		Capabilities: auth.AccountCapabilities{Responses: true},
+		ModelMapping: map[string]string{"gpt-5.4": "qwen3.5"},
+	}
+
+	orig := APIKeyExecuteFunc
+	defer func() { APIKeyExecuteFunc = orig }()
+	called := false
+	APIKeyExecuteFunc = func(ctx context.Context, account *auth.Account, requestBody []byte, capability RequestCapability, proxyOverride string, headers http.Header) (*http.Response, error) {
+		called = true
+		if capability != RequestCapabilityResponses {
+			t.Fatalf("capability = %q, want %q", capability, RequestCapabilityResponses)
+		}
+		if got := extractModelFromBody(requestBody); got != "qwen3.5" {
+			t.Fatalf("mapped model = %q, want qwen3.5", got)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"r1"}`)), Header: make(http.Header)}, nil
+	}
+
+	_, err := ExecuteRequest(context.Background(), account, []byte(`{"model":"gpt-5.4"}`), "", "", "", nil, nil, false, RequestCapabilityResponses)
+	if err != nil {
+		t.Fatalf("ExecuteRequest() error = %v", err)
+	}
+	if !called {
+		t.Fatal("expected APIKeyExecuteFunc to be called")
+	}
+}
+
+func TestExecuteRequestRejectsUnmappedAPIKeyModelWhenPassthroughDisabled(t *testing.T) {
+	account := &auth.Account{
+		DBID:         8,
+		Type:         "api_key",
+		AccessToken:  "sk-test",
+		BaseURL:      "https://provider.example.com/v1",
+		Capabilities: auth.AccountCapabilities{Responses: true},
+		ModelMapping: map[string]string{"gpt-4.1": "qwen3.5"},
+	}
+
+	_, err := ExecuteRequest(context.Background(), account, []byte(`{"model":"gpt-5.4"}`), "", "", "", nil, nil, false, RequestCapabilityResponses)
+	if err == nil {
+		t.Fatal("expected error for unmapped model")
+	}
+	proxyErr, ok := err.(*Error)
+	if !ok {
+		t.Fatalf("error type = %T, want *Error", err)
+	}
+	if proxyErr.HTTPStatus != http.StatusBadRequest {
+		t.Fatalf("HTTPStatus = %d, want %d", proxyErr.HTTPStatus, http.StatusBadRequest)
+	}
+}
+
+func TestExecuteAPIKeyRequestForwardsToConfiguredBaseURL(t *testing.T) {
+	var gotAuth string
+	var gotPath string
+	var gotBody string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotPath = r.URL.Path
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("ReadAll() error = %v", err)
+		}
+		gotBody = string(body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_123","object":"response","output":[]}`))
+	}))
+	defer server.Close()
+
+	account := &auth.Account{
+		DBID:         9,
+		Type:         "api_key",
+		AccessToken:  "sk-test",
+		BaseURL:      server.URL + "/v1",
+		ModelMapping: map[string]string{"gpt-5.4": "qwen3.5"},
+	}
+
+	resp, err := ExecuteRequest(context.Background(), account, []byte(`{"model":"gpt-5.4","input":"hi"}`), "", "", "", nil, http.Header{"X-Test": []string{"1"}}, false, RequestCapabilityResponses)
+	if err != nil {
+		t.Fatalf("ExecuteRequest() error = %v", err)
+	}
+	defer resp.Body.Close()
+
+	if gotAuth != "Bearer sk-test" {
+		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer sk-test")
+	}
+	if gotPath != "/v1/responses" {
+		t.Fatalf("path = %q, want %q", gotPath, "/v1/responses")
+	}
+	if !strings.Contains(gotBody, `"model":"qwen3.5"`) {
+		t.Fatalf("body = %s, want mapped model", gotBody)
 	}
 }

@@ -27,6 +27,7 @@ import {
 import { Plus, RefreshCw, Trash2, Zap, FlaskConical, Ban, Timer, AlertTriangle, Upload, Download, ArrowDownToLine, KeyRound, ExternalLink, FileText, FileJson, BarChart3, Search, Fingerprint, FolderOpen, Lock, Unlock, RotateCcw } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import AccountUsageModal from '../components/AccountUsageModal'
+import APIKeyAccountForm from '../components/APIKeyAccountForm'
 
 export default function Accounts() {
   const { t } = useTranslation()
@@ -64,11 +65,25 @@ export default function Accounts() {
   const [migrateKey, setMigrateKey] = useState('')
   const [migrating, setMigrating] = useState(false)
   const [importProgress, setImportProgress] = useState<{ show: boolean; current: number; total: number; success: number; duplicate: number; failed: number; done: boolean }>({ show: false, current: 0, total: 0, success: 0, duplicate: 0, failed: 0, done: false })
-  const [addMethod, setAddMethod] = useState<'rt' | 'at' | 'oauth'>('rt')
+  const [addMethod, setAddMethod] = useState<'rt' | 'at' | 'oauth' | 'api_key'>('rt')
   const [atForm, setAtForm] = useState<AddATAccountRequest>({
     access_token: '',
     proxy_url: '',
   })
+  const [apiKeyForm, setApiKeyForm] = useState({
+    name: '',
+    access_token: '',
+    base_url: '',
+    proxy_url: '',
+    capabilities: {
+      chat_completions: false,
+      responses: true,
+    },
+    mappings: [{ id: 'row-1', sourceModel: '', targetModel: '' }],
+    allow_unmapped_model_passthrough: false,
+  })
+  const [probing, setProbing] = useState(false)
+  const [probeResult, setProbeResult] = useState(null)
   const [oauthStep, setOauthStep] = useState<'generate' | 'exchange'>('generate')
   const [oauthSession, setOauthSession] = useState<{ session_id: string; auth_url: string } | null>(null)
   const [oauthProxyUrl, setOauthProxyUrl] = useState('')
@@ -216,6 +231,79 @@ export default function Accounts() {
       showToast(t('accounts.addSuccess'))
       setShowAdd(false)
       setAtForm({ access_token: '', proxy_url: '' })
+      void reload()
+    } catch (error) {
+      showToast(t('accounts.addFailed', { error: getErrorMessage(error) }), 'error')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  
+  const handleProbe = async () => {
+    if (!apiKeyForm.access_token || !apiKeyForm.base_url) return
+    setProbing(true)
+    try {
+      const formData = {
+        access_token: apiKeyForm.access_token,
+        base_url: apiKeyForm.base_url,
+        proxy_url: apiKeyForm.proxy_url,
+      }
+      const response = await fetch('/api/admin/accounts/test-temp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Admin-Key': localStorage.getItem('admin_key') || '',
+        },
+        body: JSON.stringify(formData),
+      })
+      const result = await response.json()
+      if (response.ok) {
+        setProbeResult(result.probe)
+        // 自动更新能力选择
+        setApiKeyForm(prev => ({
+          ...prev,
+          capabilities: {
+            responses: result.probe.responses,
+            chat_completions: result.probe.chat_completions,
+          },
+        }))
+      }
+    } catch (error) {
+      console.error('探测失败:', error)
+    } finally {
+      setProbing(false)
+    }
+  }
+const handleAddAPIKey = async () => {
+    if (!apiKeyForm.access_token.trim() || !apiKeyForm.base_url.trim()) return
+    setSubmitting(true)
+    try {
+      await api.createAPIKeyAccount({
+        type: 'api_key',
+        name: apiKeyForm.name,
+        access_token: apiKeyForm.access_token,
+        base_url: apiKeyForm.base_url,
+        proxy_url: apiKeyForm.proxy_url,
+        capabilities: apiKeyForm.capabilities,
+        model_mapping: Object.fromEntries(
+          apiKeyForm.mappings
+            .filter((m) => m.sourceModel.trim() && m.targetModel.trim())
+            .map((m) => [m.sourceModel, m.targetModel]),
+        ),
+        allow_unmapped_model_passthrough: apiKeyForm.allow_unmapped_model_passthrough,
+      })
+      showToast(t('accounts.addSuccess'))
+      setShowAdd(false)
+      setApiKeyForm({
+        name: '',
+        access_token: '',
+        base_url: '',
+        proxy_url: '',
+        capabilities: { chat_completions: false, responses: true },
+        mappings: [{ id: 'row-1', sourceModel: '', targetModel: '' }],
+        allow_unmapped_model_passthrough: false,
+      })
       void reload()
     } catch (error) {
       showToast(t('accounts.addFailed', { error: getErrorMessage(error) }), 'error')
@@ -980,6 +1068,9 @@ export default function Accounts() {
                         />
                       </TableHead>
                       <TableHead className="text-[13px] font-semibold">ID</TableHead>
+                      <TableHead className="text-[13px] font-semibold">Type</TableHead>
+                      <TableHead className="text-[13px] font-semibold">Base URL</TableHead>
+                      <TableHead className="text-[13px] font-semibold">Recommended</TableHead>
                       <TableHead className="text-[13px] font-semibold">{t('accounts.email')}</TableHead>
                       <TableHead className="text-[13px] font-semibold">{t('accounts.plan')}</TableHead>
                       <TableHead className="text-[13px] font-semibold">{t('accounts.status')}</TableHead>
@@ -1017,6 +1108,9 @@ export default function Accounts() {
                           />
                         </TableCell>
                         <TableCell className="text-[14px] font-mono text-muted-foreground">{account.id}</TableCell>
+                        <TableCell className="text-[13px] font-medium">{account.type ?? 'oauth'}</TableCell>
+                        <TableCell className="text-[13px] text-muted-foreground">{account.base_url || '-'}</TableCell>
+                        <TableCell className="text-[13px] font-mono text-muted-foreground">{account.recommended_path || '-'}</TableCell>
                         <TableCell className="text-[14px] text-muted-foreground">
                           {account.email || '-'}
                           {account.at_only && (
@@ -1172,6 +1266,10 @@ export default function Accounts() {
                 <Button onClick={() => void handleAddAT()} disabled={submitting || !atForm.access_token.trim()}>
                   {submitting ? t('accounts.adding') : t('accounts.submit')}
                 </Button>
+              ) : addMethod === 'api_key' ? (
+                <Button onClick={() => void handleAddAPIKey()} disabled={submitting || !apiKeyForm.access_token.trim() || !apiKeyForm.base_url.trim()}>
+                  {submitting ? t('accounts.adding') : t('accounts.submit')}
+                </Button>
               ) : oauthStep === 'generate' ? (
                 <Button onClick={() => void handleOAuthGenerate()} disabled={oauthGenerating}>
                   {oauthGenerating ? t('accounts.oauthGenerating') : t('accounts.oauthGenerateBtn')}
@@ -1221,6 +1319,17 @@ export default function Accounts() {
             >
               <KeyRound className="size-3.5" />
               {t('accounts.addMethodOAuth')}
+            </button>
+            <button
+              onClick={() => setAddMethod('api_key')}
+              className={`flex-1 flex items-center justify-center gap-1.5 rounded-lg py-2 text-sm font-semibold transition-all ${
+                addMethod === 'api_key'
+                  ? 'bg-background shadow-sm text-foreground'
+                  : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <KeyRound className="size-3.5" />
+              {t('accounts.addMethodAPIKey')}
             </button>
           </div>
 
@@ -1277,6 +1386,18 @@ export default function Accounts() {
                 />
               </div>
             </div>
+          ) : addMethod === 'api_key' ? (
+            
+            <APIKeyAccountForm
+              value={apiKeyForm}
+              onChange={setApiKeyForm}
+              onSubmit={handleAddAPIKey}
+              onProbe={handleProbe}
+              submitting={submitting}
+              probing={probing}
+              probeResult={probeResult}
+            />
+
           ) : (
             <div className="space-y-5">
               {oauthStep === 'generate' ? (

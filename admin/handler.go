@@ -238,6 +238,9 @@ func (h *Handler) GetStats(c *gin.Context) {
 type accountResponse struct {
 	ID                 int64                      `json:"id"`
 	Name               string                     `json:"name"`
+	Type               string                     `json:"type"`
+	BaseURL            string                     `json:"base_url,omitempty"`
+	RecommendedPath    string                     `json:"recommended_path,omitempty"`
 	Email              string                     `json:"email"`
 	PlanType           string                     `json:"plan_type"`
 	Status             string                     `json:"status"`
@@ -303,8 +306,16 @@ func (h *Handler) ListAccounts(c *gin.Context) {
 	accounts := make([]accountResponse, 0, len(rows))
 	for _, row := range rows {
 		resp := accountResponse{
-			ID:        row.ID,
-			Name:      row.Name,
+			ID:      row.ID,
+			Name:    row.Name,
+			Type:    row.Type,
+			BaseURL: row.GetCredential("base_url"),
+			RecommendedPath: func() string {
+				if row.Type == "api_key" {
+					return "/v1/responses"
+				}
+				return ""
+			}(),
 			Email:     row.GetCredential("email"),
 			PlanType:  row.GetCredential("plan_type"),
 			Status:    row.Status,
@@ -399,9 +410,15 @@ func (h *Handler) getCachedRequestCounts() map[int64]*database.AccountRequestCou
 }
 
 type addAccountReq struct {
-	Name         string `json:"name"`
-	RefreshToken string `json:"refresh_token"`
-	ProxyURL     string `json:"proxy_url"`
+	Name                          string            `json:"name"`
+	Type                          string            `json:"type"`
+	RefreshToken                  string            `json:"refresh_token"`
+	AccessToken                   string            `json:"access_token"`
+	BaseURL                       string            `json:"base_url"`
+	ProxyURL                      string            `json:"proxy_url"`
+	Capabilities                  map[string]bool   `json:"capabilities"`
+	ModelMapping                  map[string]string `json:"model_mapping"`
+	AllowUnmappedModelPassthrough bool              `json:"allow_unmapped_model_passthrough"`
 }
 
 // AddAccount 添加新账号（支持批量：refresh_token 按行分割）
@@ -414,7 +431,60 @@ func (h *Handler) AddAccount(c *gin.Context) {
 
 	// 输入验证和清理
 	req.Name = security.SanitizeInput(req.Name)
+	req.Type = security.SanitizeInput(req.Type)
+	req.BaseURL = security.SanitizeInput(req.BaseURL)
 	req.ProxyURL = security.SanitizeInput(req.ProxyURL)
+
+	if req.Type == "api_key" {
+		if strings.TrimSpace(req.AccessToken) == "" {
+			writeError(c, http.StatusBadRequest, "access_token 是必填字段")
+			return
+		}
+		if strings.TrimSpace(req.BaseURL) == "" {
+			writeError(c, http.StatusBadRequest, "base_url 是必填字段")
+			return
+		}
+		if !req.Capabilities["chat_completions"] && !req.Capabilities["responses"] {
+			writeError(c, http.StatusBadRequest, "至少启用一种上游接口能力")
+			return
+		}
+		if err := security.ValidateProxyURL(req.ProxyURL); err != nil {
+			writeError(c, http.StatusBadRequest, "代理URL无效")
+			return
+		}
+
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+		defer cancel()
+		id, err := h.db.InsertAccountWithTypeAndCredentials(ctx, req.Name, "api_key", map[string]interface{}{
+			"access_token": req.AccessToken,
+			"base_url":     req.BaseURL,
+			"capabilities": map[string]interface{}{
+				"chat_completions": req.Capabilities["chat_completions"],
+				"responses":        req.Capabilities["responses"],
+			},
+			"model_mapping":                    req.ModelMapping,
+			"allow_unmapped_model_passthrough": req.AllowUnmappedModelPassthrough,
+		}, req.ProxyURL)
+		if err != nil {
+			writeInternalError(c, err)
+			return
+		}
+
+		h.db.InsertAccountEventAsync(id, "added", "manual_api_key")
+		h.store.AddAccount(&auth.Account{
+			DBID:                          id,
+			Type:                          "api_key",
+			AccessToken:                   req.AccessToken,
+			BaseURL:                       req.BaseURL,
+			ProxyURL:                      req.ProxyURL,
+			Capabilities:                  auth.AccountCapabilities{ChatCompletions: req.Capabilities["chat_completions"], Responses: req.Capabilities["responses"]},
+			ModelMapping:                  req.ModelMapping,
+			AllowUnmappedModelPassthrough: req.AllowUnmappedModelPassthrough,
+		})
+
+		c.JSON(http.StatusOK, createAccountResponse{ID: id, Message: "API Key 账号已添加"})
+		return
+	}
 
 	if req.RefreshToken == "" {
 		writeError(c, http.StatusBadRequest, "refresh_token 是必填字段")

@@ -32,8 +32,9 @@ type Options struct {
 
 // Metadata 常量定义
 const (
-	ExecutionSessionMetadataKey = "execution_session"
-	SelectedAuthMetadataKey     = "selected_auth"
+	ExecutionSessionMetadataKey    = "execution_session"
+	SelectedAuthMetadataKey        = "selected_auth"
+	SelectedAccountTypeMetadataKey = "selected_account_type"
 )
 
 // metadataString 从元数据中提取字符串值

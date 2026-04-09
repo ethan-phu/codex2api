@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/codex2api/auth"
 	"github.com/codex2api/database"
 	"github.com/codex2api/security"
 	"github.com/gin-gonic/gin"
@@ -117,11 +118,17 @@ func (h *Handler) Messages(c *gin.Context) {
 	var lastStatusCode int
 	var lastBody []byte
 	excludeAccounts := make(map[int64]bool)
+	lockedType := lockedAccountType(c)
+	selection := auth.AccountSelectionFilter{
+		RequestCapability: auth.RequestCapabilityChatCompletions,
+		Model:             gjson.GetBytes(codexBody, "model").String(),
+		LockedAccountType: lockedType,
+	}
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		account, stickyProxyURL := h.nextAccountForSession(sessionID, excludeAccounts)
+		account, stickyProxyURL := h.nextAccountForSessionFiltered(sessionID, excludeAccounts, selection)
 		if account == nil {
-			account, stickyProxyURL = h.store.WaitForSessionAvailable(c.Request.Context(), sessionID, 30*time.Second, excludeAccounts)
+			account, stickyProxyURL = h.store.WaitForSessionAvailableFiltered(c.Request.Context(), sessionID, 30*time.Second, excludeAccounts, selection)
 			if account == nil {
 				if lastStatusCode == http.StatusTooManyRequests && len(lastBody) > 0 {
 					sendAnthropicError(c, http.StatusTooManyRequests, "rate_limit_error", "All accounts rate limited")
@@ -133,6 +140,11 @@ func (h *Handler) Messages(c *gin.Context) {
 		}
 
 		start := time.Now()
+		if lockedType == "" {
+			lockedType = account.Type
+			selection.LockedAccountType = lockedType
+			c.Set(SelectedAccountTypeMetadataKey, lockedType)
+		}
 		proxyURL := stickyProxyURL
 		if proxyURL == "" {
 			proxyURL = h.store.NextProxy()

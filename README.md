@@ -208,6 +208,8 @@ Vite 会自动代理 `/api` 和 `/health` 到后端，开发时访问 `http://lo
 | `GET /v1/models` | 返回可用模型列表 |
 | `GET /health` | 健康检查 |
 
+> 对于 OpenAI-compatible `api_key` 上游供应商，推荐优先使用 `POST /v1/responses`。`POST /v1/chat/completions` 保留兼容入口，但具体返回质量取决于上游供应商实现。
+
 > 完整请求/响应格式、错误码参见 [API 文档](docs/API.md)。
 
 ### Token 上传与账号管理

@@ -43,6 +43,25 @@ func (h *Handler) nextAccountForSession(sessionID string, exclude map[int64]bool
 	return h.store.NextForSession(sessionID, exclude)
 }
 
+func (h *Handler) nextAccountForSessionFiltered(sessionID string, exclude map[int64]bool, filter auth.AccountSelectionFilter) (*auth.Account, string) {
+	if h == nil || h.store == nil {
+		return nil, ""
+	}
+	return h.store.NextForSessionFiltered(sessionID, exclude, filter)
+}
+
+func lockedAccountType(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	if v, ok := c.Get(SelectedAccountTypeMetadataKey); ok {
+		if s, ok := v.(string); ok {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
 type usageLimitDetails struct {
 	message         string
 	planType        string
@@ -449,12 +468,18 @@ func (h *Handler) Responses(c *gin.Context) {
 	var lastStatusCode int
 	var lastBody []byte
 	excludeAccounts := make(map[int64]bool) // 重试时排除已失败的账号
+	lockedType := lockedAccountType(c)
+	selection := auth.AccountSelectionFilter{
+		RequestCapability: auth.RequestCapabilityChatCompletions,
+		Model:             model,
+		LockedAccountType: lockedType,
+	}
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		account, stickyProxyURL := h.nextAccountForSession(sessionID, excludeAccounts)
+		account, stickyProxyURL := h.nextAccountForSessionFiltered(sessionID, excludeAccounts, selection)
 		if account == nil {
 			// 排队等待可用账号（最多 30s）
-			account, stickyProxyURL = h.store.WaitForSessionAvailable(c.Request.Context(), sessionID, 30*time.Second, excludeAccounts)
+			account, stickyProxyURL = h.store.WaitForSessionAvailableFiltered(c.Request.Context(), sessionID, 30*time.Second, excludeAccounts, selection)
 			if account == nil {
 				if lastStatusCode == http.StatusTooManyRequests && len(lastBody) > 0 {
 					h.sendFinalUpstreamError(c, lastStatusCode, lastBody)
@@ -468,6 +493,11 @@ func (h *Handler) Responses(c *gin.Context) {
 		}
 
 		start := time.Now()
+		if lockedType == "" {
+			lockedType = account.Type
+			selection.LockedAccountType = lockedType
+			c.Set(SelectedAccountTypeMetadataKey, lockedType)
+		}
 		proxyURL := stickyProxyURL
 		if proxyURL == "" {
 			proxyURL = h.store.NextProxy()
@@ -488,8 +518,12 @@ func (h *Handler) Responses(c *gin.Context) {
 
 		// 透传下游请求头用于指纹学习
 		downstreamHeaders := c.Request.Header.Clone()
+		requestBodyForUpstream := rawBody
+		if account.Type != "api_key" {
+			requestBodyForUpstream = codexBody
+		}
 
-		resp, reqErr := ExecuteRequest(c.Request.Context(), account, codexBody, sessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
+		resp, reqErr := ExecuteRequest(c.Request.Context(), account, requestBodyForUpstream, sessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket, RequestCapabilityResponses)
 		durationMs := int(time.Since(start).Milliseconds())
 
 		if reqErr != nil {
@@ -547,6 +581,28 @@ func (h *Handler) Responses(c *gin.Context) {
 			}
 
 			h.sendFinalUpstreamError(c, resp.StatusCode, errBody)
+			return
+		}
+
+		if account.Type == "api_key" {
+			account.Mu().RLock()
+			c.Set("x-account-email", account.Email)
+			account.Mu().RUnlock()
+			c.Set("x-account-proxy", proxyURL)
+			c.Set("x-model", model)
+			if isStream {
+				c.Header("Content-Type", "text/event-stream")
+				c.Header("Cache-Control", "no-cache")
+				c.Header("Connection", "keep-alive")
+				c.Header("X-Accel-Buffering", "no")
+				_, _ = io.Copy(c.Writer, resp.Body)
+			} else {
+				body, _ := io.ReadAll(resp.Body)
+				c.Data(http.StatusOK, "application/json", body)
+			}
+			resp.Body.Close()
+			h.store.ReportRequestSuccess(account, time.Since(start))
+			h.store.Release(account)
 			return
 		}
 
@@ -820,12 +876,18 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	var lastStatusCode int
 	var lastBody []byte
 	excludeAccounts := make(map[int64]bool) // 重试时排除已失败的账号
+	lockedType := lockedAccountType(c)
+	selection := auth.AccountSelectionFilter{
+		RequestCapability: auth.RequestCapabilityChatCompletions,
+		Model:             model,
+		LockedAccountType: lockedType,
+	}
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		account, stickyProxyURL := h.nextAccountForSession(sessionID, excludeAccounts)
+		account, stickyProxyURL := h.nextAccountForSessionFiltered(sessionID, excludeAccounts, selection)
 		if account == nil {
 			// 排队等待可用账号（最多 30s）
-			account, stickyProxyURL = h.store.WaitForSessionAvailable(c.Request.Context(), sessionID, 30*time.Second, excludeAccounts)
+			account, stickyProxyURL = h.store.WaitForSessionAvailableFiltered(c.Request.Context(), sessionID, 30*time.Second, excludeAccounts, selection)
 			if account == nil {
 				if lastStatusCode == http.StatusTooManyRequests && len(lastBody) > 0 {
 					h.sendFinalUpstreamError(c, lastStatusCode, lastBody)
@@ -839,6 +901,11 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		}
 
 		start := time.Now()
+		if lockedType == "" {
+			lockedType = account.Type
+			selection.LockedAccountType = lockedType
+			c.Set(SelectedAccountTypeMetadataKey, lockedType)
+		}
 		proxyURL := stickyProxyURL
 		if proxyURL == "" {
 			proxyURL = h.store.NextProxy()
@@ -859,8 +926,12 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 
 		// 透传下游请求头用于指纹学习
 		downstreamHeaders := c.Request.Header.Clone()
+		requestBodyForUpstream := rawBody
+		if account.Type != "api_key" {
+			requestBodyForUpstream = codexBody
+		}
 
-		resp, reqErr := ExecuteRequest(c.Request.Context(), account, codexBody, sessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket)
+		resp, reqErr := ExecuteRequest(c.Request.Context(), account, requestBodyForUpstream, sessionID, proxyURL, apiKey, deviceCfg, downstreamHeaders, useWebsocket, RequestCapabilityChatCompletions)
 		durationMs := int(time.Since(start).Milliseconds())
 
 		if reqErr != nil {
@@ -918,6 +989,28 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 			}
 
 			h.sendFinalUpstreamError(c, resp.StatusCode, errBody)
+			return
+		}
+
+		if account.Type == "api_key" {
+			account.Mu().RLock()
+			c.Set("x-account-email", account.Email)
+			account.Mu().RUnlock()
+			c.Set("x-account-proxy", proxyURL)
+			c.Set("x-model", model)
+			if isStream {
+				c.Header("Content-Type", "text/event-stream")
+				c.Header("Cache-Control", "no-cache")
+				c.Header("Connection", "keep-alive")
+				c.Header("X-Accel-Buffering", "no")
+				_, _ = io.Copy(c.Writer, resp.Body)
+			} else {
+				body, _ := io.ReadAll(resp.Body)
+				c.Data(http.StatusOK, "application/json", body)
+			}
+			resp.Body.Close()
+			h.store.ReportRequestSuccess(account, time.Since(start))
+			h.store.Release(account)
 			return
 		}
 

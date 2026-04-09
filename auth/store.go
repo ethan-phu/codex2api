@@ -38,19 +38,25 @@ const (
 
 // Account 运行时账号状态
 type Account struct {
-	mu             sync.RWMutex
-	DBID           int64 // 数据库 ID
-	RefreshToken   string
-	AccessToken    string
-	ExpiresAt      time.Time
-	AccountID      string
-	Email          string
-	PlanType       string
-	ProxyURL       string
-	Status         AccountStatus
-	CooldownUtil   time.Time
-	CooldownReason string // rate_limited / unauthorized / 空
-	ErrorMsg       string
+	mu                            sync.RWMutex
+	DBID                          int64 // 数据库 ID
+	Type                          string
+	BaseURL                       string
+	Capabilities                  AccountCapabilities
+	CapabilityProbe               AccountCapabilityProbe
+	ModelMapping                  map[string]string
+	AllowUnmappedModelPassthrough bool
+	RefreshToken                  string
+	AccessToken                   string
+	ExpiresAt                     time.Time
+	AccountID                     string
+	Email                         string
+	PlanType                      string
+	ProxyURL                      string
+	Status                        AccountStatus
+	CooldownUtil                  time.Time
+	CooldownReason                string // rate_limited / unauthorized / 空
+	ErrorMsg                      string
 
 	// 用量进度（从 Codex 响应头被动解析）
 	UsagePercent7d        float64 // 7d 窗口使用率 0-100+
@@ -1067,10 +1073,21 @@ func (s *Store) loadFromDB(ctx context.Context) error {
 
 		account := &Account{
 			DBID:         row.ID,
+			Type:         strings.TrimSpace(row.Type),
 			RefreshToken: rt,
 			ProxyURL:     proxy,
 			HealthTier:   HealthTierWarm,
 			AddedAt:      row.CreatedAt.UnixNano(),
+		}
+		if account.Type == "" {
+			account.Type = "oauth"
+		}
+		if account.Type == "api_key" {
+			account.BaseURL = strings.TrimSpace(row.GetCredential("base_url"))
+			account.Capabilities = parseAccountCapabilities(database.MapObject(row.Credentials, "capabilities"))
+			account.CapabilityProbe = parseAccountCapabilityProbe(database.MapObject(row.Credentials, "capabilities_probe"))
+			account.ModelMapping = parseStringMapping(database.MapObject(row.Credentials, "model_mapping"))
+			account.AllowUnmappedModelPassthrough = database.MapBool(row.Credentials, "allow_unmapped_model_passthrough")
 		}
 		if row.Locked {
 			atomic.StoreInt32(&account.Locked, 1)
@@ -1238,12 +1255,37 @@ func (s *Store) Next() *Account {
 // NextExcluding 获取下一个可用账号，排除指定的账号 ID 集合
 // 用于重试时避免再次选到已失败（如 401）的账号
 func (s *Store) NextExcluding(exclude map[int64]bool) *Account {
+	return s.NextExcludingFiltered(exclude, AccountSelectionFilter{})
+}
+
+func (s *Store) NextExcludingFiltered(exclude map[int64]bool, filter AccountSelectionFilter) *Account {
 	if scheduler := s.getFastScheduler(); scheduler != nil {
-		return scheduler.AcquireExcluding(exclude)
+		// 过滤逻辑当前仅用于非 fast scheduler 路径，避免扩大本次变更范围。
+		// 当存在过滤条件时，回退到通用选择逻辑。
+		if filter == (AccountSelectionFilter{}) {
+			return scheduler.AcquireExcluding(exclude)
+		}
 	}
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
+	preferAPIKey := false
+	if filter.LockedAccountType == "" && filter.RequestCapability != "" {
+		for _, acc := range s.accounts {
+			if exclude != nil && exclude[acc.DBID] {
+				continue
+			}
+			if acc.Type != "api_key" {
+				continue
+			}
+			if !accountMatchesFilter(acc, filter) || !acc.IsAvailable() {
+				continue
+			}
+			preferAPIKey = true
+			break
+		}
+	}
 
 	var best *Account
 	bestPriority := -1
@@ -1256,6 +1298,12 @@ func (s *Store) NextExcluding(exclude map[int64]bool) *Account {
 
 	for _, acc := range s.accounts {
 		if exclude != nil && exclude[acc.DBID] {
+			continue
+		}
+		if preferAPIKey && acc.Type != "api_key" {
+			continue
+		}
+		if !accountMatchesFilter(acc, filter) {
 			continue
 		}
 		if !acc.IsAvailable() {
@@ -1345,12 +1393,16 @@ func (s *Store) UnbindSessionAffinity(key string, accountID int64) {
 
 // NextForSession 优先复用已绑定的账号和代理，失败时回退到普通选号。
 func (s *Store) NextForSession(key string, exclude map[int64]bool) (*Account, string) {
+	return s.NextForSessionFiltered(key, exclude, AccountSelectionFilter{})
+}
+
+func (s *Store) NextForSessionFiltered(key string, exclude map[int64]bool, filter AccountSelectionFilter) (*Account, string) {
 	if s == nil {
 		return nil, ""
 	}
 	key = strings.TrimSpace(key)
 	if key == "" {
-		return s.NextExcluding(exclude), ""
+		return s.NextExcludingFiltered(exclude, filter), ""
 	}
 
 	now := time.Now()
@@ -1365,15 +1417,19 @@ func (s *Store) NextForSession(key string, exclude map[int64]bool) (*Account, st
 				delete(s.sessionBindings, key)
 			}
 			s.sessionMu.Unlock()
-		} else if acc := s.takeByIDExcluding(binding.accountID, exclude); acc != nil {
+		} else if acc := s.takeByIDExcludingFiltered(binding.accountID, exclude, filter); acc != nil {
 			return acc, binding.proxyURL
 		}
 	}
 
-	return s.NextExcluding(exclude), ""
+	return s.NextExcludingFiltered(exclude, filter), ""
 }
 
 func (s *Store) takeByIDExcluding(id int64, exclude map[int64]bool) *Account {
+	return s.takeByIDExcludingFiltered(id, exclude, AccountSelectionFilter{})
+}
+
+func (s *Store) takeByIDExcludingFiltered(id int64, exclude map[int64]bool, filter AccountSelectionFilter) *Account {
 	if s == nil || id == 0 {
 		return nil
 	}
@@ -1390,7 +1446,7 @@ func (s *Store) takeByIDExcluding(id int64, exclude map[int64]bool) *Account {
 		}
 	}
 	s.mu.RUnlock()
-	if target == nil || !target.IsAvailable() {
+	if target == nil || !accountMatchesFilter(target, filter) || !target.IsAvailable() {
 		return nil
 	}
 
@@ -1408,12 +1464,16 @@ func (s *Store) takeByIDExcluding(id int64, exclude map[int64]bool) *Account {
 
 // WaitForAvailable 等待可用账号（带超时的请求排队）
 func (s *Store) WaitForAvailable(ctx context.Context, timeout time.Duration) *Account {
-	acc, _ := s.WaitForSessionAvailable(ctx, "", timeout, nil)
+	acc, _ := s.WaitForSessionAvailableFiltered(ctx, "", timeout, nil, AccountSelectionFilter{})
 	return acc
 }
 
 // WaitForSessionAvailable waits for a session-preferred account and proxy pair.
 func (s *Store) WaitForSessionAvailable(ctx context.Context, key string, timeout time.Duration, exclude map[int64]bool) (*Account, string) {
+	return s.WaitForSessionAvailableFiltered(ctx, key, timeout, exclude, AccountSelectionFilter{})
+}
+
+func (s *Store) WaitForSessionAvailableFiltered(ctx context.Context, key string, timeout time.Duration, exclude map[int64]bool, filter AccountSelectionFilter) (*Account, string) {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 
@@ -1428,7 +1488,7 @@ func (s *Store) WaitForSessionAvailable(ctx context.Context, key string, timeout
 		case <-deadline.C:
 			return nil, ""
 		default:
-			acc, proxyURL := s.NextForSession(key, exclude)
+			acc, proxyURL := s.NextForSessionFiltered(key, exclude, filter)
 			if acc != nil {
 				return acc, proxyURL
 			}

@@ -3,11 +3,16 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/codex2api/auth"
+	"github.com/codex2api/cache"
 	"github.com/codex2api/database"
 	"github.com/gin-gonic/gin"
 )
@@ -195,5 +200,291 @@ func TestAuthMiddlewareSetsAPIKeyContext(t *testing.T) {
 	}
 	if payload.Raw != key {
 		t.Fatalf("raw = %q, want %q", payload.Raw, key)
+	}
+}
+
+func TestChatCompletionsRetryStaysOnInitiallySelectedAccountType(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := auth.NewStore(nil, cache.NewMemory(1), &database.SystemSettings{
+		MaxConcurrency:  2,
+		TestConcurrency: 1,
+		TestModel:       "gpt-5.4",
+	})
+	store.AddAccount(&auth.Account{
+		DBID:         1,
+		Type:         "api_key",
+		AccessToken:  "sk-a",
+		ExpiresAt:    time.Now().Add(time.Hour),
+		Status:       auth.StatusReady,
+		Capabilities: auth.AccountCapabilities{ChatCompletions: true},
+		ModelMapping: map[string]string{"gpt-5.4": "qwen3.5"},
+	})
+	store.AddAccount(&auth.Account{
+		DBID:        2,
+		Type:        "oauth",
+		AccessToken: "at-b",
+		ExpiresAt:   time.Now().Add(time.Hour),
+		Status:      auth.StatusReady,
+	})
+
+	h := NewHandler(store, nil, nil, nil)
+	attempt := 0
+	orig := APIKeyExecuteFunc
+	defer func() { APIKeyExecuteFunc = orig }()
+	APIKeyExecuteFunc = func(ctx context.Context, account *auth.Account, requestBody []byte, capability RequestCapability, proxyOverride string, headers http.Header) (*http.Response, error) {
+		attempt++
+		if account.Type != "api_key" {
+			t.Fatalf("retry switched to %s, want api_key", account.Type)
+		}
+		if attempt == 1 {
+			return nil, ErrUpstream(http.StatusTooManyRequests, "rate limited", nil)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"ok","object":"response","output":[]}`)), Header: make(http.Header)}, nil
+	}
+
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+
+	h.ChatCompletions(ctx)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d when no alternative api_key account exists", rec.Code, http.StatusServiceUnavailable)
+	}
+	if attempt != 1 {
+		t.Fatalf("attempts = %d, want 1; handler should not fall back to oauth after api_key is locked", attempt)
+	}
+	if attempt == 0 {
+		t.Fatal("expected api_key executor to be called")
+	}
+}
+
+func TestResponsesRetryStaysOnInitiallySelectedAccountType(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := auth.NewStore(nil, cache.NewMemory(1), &database.SystemSettings{
+		MaxConcurrency:  2,
+		TestConcurrency: 1,
+		TestModel:       "gpt-5.4",
+	})
+	store.AddAccount(&auth.Account{
+		DBID:         1,
+		Type:         "api_key",
+		AccessToken:  "sk-a",
+		ExpiresAt:    time.Now().Add(time.Hour),
+		Status:       auth.StatusReady,
+		Capabilities: auth.AccountCapabilities{ChatCompletions: true},
+		ModelMapping: map[string]string{"gpt-5.4": "qwen3.5"},
+	})
+	store.AddAccount(&auth.Account{
+		DBID:        2,
+		Type:        "oauth",
+		AccessToken: "at-b",
+		ExpiresAt:   time.Now().Add(time.Hour),
+		Status:      auth.StatusReady,
+	})
+
+	h := NewHandler(store, nil, nil, nil)
+	attempt := 0
+	orig := APIKeyExecuteFunc
+	defer func() { APIKeyExecuteFunc = orig }()
+	APIKeyExecuteFunc = func(ctx context.Context, account *auth.Account, requestBody []byte, capability RequestCapability, proxyOverride string, headers http.Header) (*http.Response, error) {
+		attempt++
+		if account.Type != "api_key" {
+			t.Fatalf("retry switched to %s, want api_key", account.Type)
+		}
+		if attempt == 1 {
+			return nil, ErrUpstream(http.StatusTooManyRequests, "rate limited", nil)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"ok","object":"response","output":[]}`)), Header: make(http.Header)}, nil
+	}
+
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","input":"hi"}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+
+	h.Responses(ctx)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d when no alternative api_key account exists", rec.Code, http.StatusServiceUnavailable)
+	}
+	if attempt != 1 {
+		t.Fatalf("attempts = %d, want 1; handler should not fall back to oauth after api_key is locked", attempt)
+	}
+}
+
+func TestMessagesRetryStaysOnInitiallySelectedAccountType(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := auth.NewStore(nil, cache.NewMemory(1), &database.SystemSettings{
+		MaxConcurrency:  2,
+		TestConcurrency: 1,
+		TestModel:       "gpt-5.4",
+	})
+	store.AddAccount(&auth.Account{
+		DBID:         1,
+		Type:         "api_key",
+		AccessToken:  "sk-a",
+		ExpiresAt:    time.Now().Add(time.Hour),
+		Status:       auth.StatusReady,
+		Capabilities: auth.AccountCapabilities{ChatCompletions: true},
+		ModelMapping: map[string]string{"gpt-5.4": "qwen3.5"},
+	})
+	store.AddAccount(&auth.Account{
+		DBID:        2,
+		Type:        "oauth",
+		AccessToken: "at-b",
+		ExpiresAt:   time.Now().Add(time.Hour),
+		Status:      auth.StatusReady,
+	})
+
+	h := NewHandler(store, nil, nil, nil)
+	attempt := 0
+	orig := APIKeyExecuteFunc
+	defer func() { APIKeyExecuteFunc = orig }()
+	APIKeyExecuteFunc = func(ctx context.Context, account *auth.Account, requestBody []byte, capability RequestCapability, proxyOverride string, headers http.Header) (*http.Response, error) {
+		attempt++
+		if account.Type != "api_key" {
+			t.Fatalf("retry switched to %s, want api_key", account.Type)
+		}
+		if attempt == 1 {
+			return nil, ErrUpstream(http.StatusTooManyRequests, "rate limited", nil)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"ok","object":"response","output":[]}`)), Header: make(http.Header)}, nil
+	}
+
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-3-5-sonnet-20241022","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+
+	h.Messages(ctx)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d when no alternative api_key account exists", rec.Code, http.StatusServiceUnavailable)
+	}
+	if attempt != 1 {
+		t.Fatalf("attempts = %d, want 1; handler should not fall back to oauth after api_key is locked", attempt)
+	}
+}
+
+func TestChatCompletionsUsesRawChatBodyForAPIKeyExecutor(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := auth.NewStore(nil, cache.NewMemory(1), &database.SystemSettings{MaxConcurrency: 1, TestConcurrency: 1, TestModel: "gpt-5.4"})
+	store.AddAccount(&auth.Account{
+		DBID:         1,
+		Type:         "api_key",
+		AccessToken:  "sk-a",
+		ExpiresAt:    time.Now().Add(time.Hour),
+		Status:       auth.StatusReady,
+		Capabilities: auth.AccountCapabilities{ChatCompletions: true},
+		ModelMapping: map[string]string{"gpt-5.4": "qwen3.5"},
+	})
+
+	h := NewHandler(store, nil, nil, nil)
+	var gotCapability RequestCapability
+	var gotBody string
+	orig := APIKeyExecuteFunc
+	defer func() { APIKeyExecuteFunc = orig }()
+	APIKeyExecuteFunc = func(ctx context.Context, account *auth.Account, requestBody []byte, capability RequestCapability, proxyOverride string, headers http.Header) (*http.Response, error) {
+		gotCapability = capability
+		gotBody = string(requestBody)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"ok","object":"chat.completion","choices":[]}`)), Header: make(http.Header)}, nil
+	}
+
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+
+	h.ChatCompletions(ctx)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if gotCapability != RequestCapabilityChatCompletions {
+		t.Fatalf("capability = %q, want %q", gotCapability, RequestCapabilityChatCompletions)
+	}
+	if !strings.Contains(gotBody, `"messages"`) {
+		t.Fatalf("body = %s, want raw chat body", gotBody)
+	}
+	if strings.Contains(gotBody, `"input"`) {
+		t.Fatalf("body = %s, should not contain codex input field", gotBody)
+	}
+}
+
+func TestResponsesUsesRawResponsesBodyForAPIKeyExecutor(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := auth.NewStore(nil, cache.NewMemory(1), &database.SystemSettings{MaxConcurrency: 1, TestConcurrency: 1, TestModel: "gpt-5.4"})
+	store.AddAccount(&auth.Account{
+		DBID:         1,
+		Type:         "api_key",
+		AccessToken:  "sk-a",
+		ExpiresAt:    time.Now().Add(time.Hour),
+		Status:       auth.StatusReady,
+		Capabilities: auth.AccountCapabilities{Responses: true},
+		ModelMapping: map[string]string{"gpt-5.4": "qwen3.5"},
+	})
+
+	h := NewHandler(store, nil, nil, nil)
+	var gotCapability RequestCapability
+	var gotBody string
+	orig := APIKeyExecuteFunc
+	defer func() { APIKeyExecuteFunc = orig }()
+	APIKeyExecuteFunc = func(ctx context.Context, account *auth.Account, requestBody []byte, capability RequestCapability, proxyOverride string, headers http.Header) (*http.Response, error) {
+		gotCapability = capability
+		gotBody = string(requestBody)
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"ok","object":"response","output":[]}`)), Header: make(http.Header)}, nil
+	}
+
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4","input":"hi"}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+
+	h.Responses(ctx)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if gotCapability != RequestCapabilityResponses {
+		t.Fatalf("capability = %q, want %q", gotCapability, RequestCapabilityResponses)
+	}
+	if !strings.Contains(gotBody, `"input":"hi"`) {
+		t.Fatalf("body = %s, want raw responses body", gotBody)
+	}
+}
+
+func TestChatCompletionsStreamsRawOpenAIChunksForAPIKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	store := auth.NewStore(nil, cache.NewMemory(1), &database.SystemSettings{MaxConcurrency: 1, TestConcurrency: 1, TestModel: "gpt-5.4"})
+	store.AddAccount(&auth.Account{
+		DBID:         1,
+		Type:         "api_key",
+		AccessToken:  "sk-a",
+		ExpiresAt:    time.Now().Add(time.Hour),
+		Status:       auth.StatusReady,
+		Capabilities: auth.AccountCapabilities{ChatCompletions: true},
+		ModelMapping: map[string]string{"gpt-5.4": "gpt-5.4"},
+	})
+
+	h := NewHandler(store, nil, nil, nil)
+	orig := APIKeyExecuteFunc
+	defer func() { APIKeyExecuteFunc = orig }()
+	APIKeyExecuteFunc = func(ctx context.Context, account *auth.Account, requestBody []byte, capability RequestCapability, proxyOverride string, headers http.Header) (*http.Response, error) {
+		body := "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n" +
+			"data: [DONE]\n\n"
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	}
+
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+
+	h.ChatCompletions(ctx)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if !strings.Contains(rec.Body.String(), `chat.completion.chunk`) {
+		t.Fatalf("body = %s, want raw openai chunk passthrough", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `[DONE]`) {
+		t.Fatalf("body = %s, want [DONE] marker", rec.Body.String())
 	}
 }

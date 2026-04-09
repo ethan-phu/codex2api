@@ -50,6 +50,51 @@ func (a *AccountRow) GetCredential(key string) string {
 	}
 }
 
+func MapObject(raw map[string]interface{}, key string) map[string]any {
+	if raw == nil {
+		return nil
+	}
+	v, ok := raw[key]
+	if !ok || v == nil {
+		return nil
+	}
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	if m, ok := v.(map[string]interface{}); ok {
+		return m
+	}
+	return nil
+}
+
+func MapBool(raw map[string]interface{}, key string) bool {
+	if raw == nil {
+		return false
+	}
+	v, ok := raw[key]
+	if !ok || v == nil {
+		return false
+	}
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	return false
+}
+
+func MapString(raw map[string]interface{}, key string) string {
+	if raw == nil {
+		return ""
+	}
+	v, ok := raw[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
 // DB PostgreSQL 数据库操作
 type DB struct {
 	conn   *sql.DB
@@ -1536,6 +1581,11 @@ func (db *DB) UpdateCredentials(ctx context.Context, id int64, credentials map[s
 	return tx.Commit()
 }
 
+func (db *DB) UpdateAccountType(ctx context.Context, id int64, accountType string) error {
+	_, err := db.conn.ExecContext(ctx, `UPDATE accounts SET type = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`, accountType, id)
+	return err
+}
+
 // UpdateUsageSnapshot 持久化账号用量快照（7d + 5h）
 func (db *DB) UpdateUsageSnapshot(ctx context.Context, id int64, pct7d float64, updatedAt time.Time) error {
 	return db.UpdateCredentials(ctx, id, map[string]interface{}{
@@ -1663,6 +1713,19 @@ func (db *DB) InsertAccount(ctx context.Context, name string, refreshToken strin
 		`INSERT INTO accounts (name, credentials, proxy_url) VALUES ($1, $2, $3) RETURNING id`,
 		`INSERT INTO accounts (name, credentials, proxy_url) VALUES ($1, $2, $3)`,
 		name, credJSON, proxyURL,
+	)
+}
+
+func (db *DB) InsertAccountWithTypeAndCredentials(ctx context.Context, name string, accountType string, credentials map[string]interface{}, proxyURL string) (int64, error) {
+	credJSON, err := json.Marshal(credentials)
+	if err != nil {
+		return 0, err
+	}
+
+	return db.insertRowID(ctx,
+		`INSERT INTO accounts (name, type, credentials, proxy_url) VALUES ($1, $2, $3, $4) RETURNING id`,
+		`INSERT INTO accounts (name, type, credentials, proxy_url) VALUES ($1, $2, $3, $4)`,
+		name, accountType, credJSON, proxyURL,
 	)
 }
 

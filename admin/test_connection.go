@@ -48,10 +48,36 @@ func (h *Handler) TestConnection(c *gin.Context) {
 	// 检查 access_token 是否可用
 	account.Mu().RLock()
 	hasToken := account.AccessToken != ""
+	accountType := account.Type
 	account.Mu().RUnlock()
 
 	if !hasToken {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "账号没有可用的 Access Token，请先刷新"})
+		return
+	}
+
+	if accountType == "api_key" {
+		probe, err := proxy.APIKeyProbeFunc(c.Request.Context(), account)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+			return
+		}
+		if err := h.db.UpdateCredentials(c.Request.Context(), id, map[string]interface{}{
+			"capabilities_probe": map[string]interface{}{
+				"probed_at":         probe.ProbedAt.Format(time.RFC3339),
+				"chat_completions":  probe.ChatCompletions,
+				"responses":         probe.Responses,
+				"chat_message":      probe.ChatMessage,
+				"responses_message": probe.ResponsesMessage,
+			},
+		}); err != nil {
+			writeInternalError(c, err)
+			return
+		}
+		account.Mu().Lock()
+		account.CapabilityProbe = probe
+		account.Mu().Unlock()
+		c.JSON(http.StatusOK, gin.H{"probe": probe})
 		return
 	}
 

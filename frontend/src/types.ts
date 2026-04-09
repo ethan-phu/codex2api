@@ -21,6 +21,22 @@ export interface AccountRow {
   email: string
   plan_type: string
   status: AccountStatus
+  type?: string
+  base_url?: string
+  recommended_path?: string
+  capabilities?: {
+    chat_completions?: boolean
+    responses?: boolean
+  }
+  capabilities_probe?: {
+    probed_at?: ISODateString
+    chat_completions?: boolean
+    responses?: boolean
+    chat_message?: string
+    responses_message?: string
+  }
+  model_mapping_count?: number
+  allow_unmapped_model_passthrough?: boolean
   at_only?: boolean
   health_tier?: string
   scheduler_score?: number
@@ -67,6 +83,20 @@ export interface AddATAccountRequest {
   name?: string
   access_token: string
   proxy_url: string
+}
+
+export interface CreateAPIKeyAccountRequest {
+  name?: string
+  type: 'api_key'
+  access_token: string
+  base_url: string
+  proxy_url: string
+  capabilities: {
+    chat_completions: boolean
+    responses: boolean
+  }
+  model_mapping: Record<string, string>
+  allow_unmapped_model_passthrough: boolean
 }
 
 export interface AccountModelStat {
